@@ -8,6 +8,8 @@ TURBO-CPP transforms the Vicharak Shrike-Fi dual-silicon board into a pocket-siz
 
 ## Overview & The Nostalgic Factor
 
+![Turbo CPP screenshot](tcpp.png)
+
 For an entire generation of engineers in the early 1990s, learning to program meant launching `TC.EXE` in MS-DOS and staring at that unmistakable royal-blue editor (`#0000AA`), yellow and white syntax highlights, double-line box borders, and cyan message panes. You wrote `void main()`, hit compile, dropped straight into the black `C:\TC\BIN>` DOS User Screen, and poked hardware ports directly without layers of OS abstractions standing in the way.
 
 **TURBO-CPP** brings that exact workflow to modern **MCU + FPGA** hardware:
