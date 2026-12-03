@@ -4,9 +4,18 @@
 #include <SPI.h>
 #include <LittleFS.h>
 #include <Shrike.h>
+#include "esp_netif.h"
+#include "lwip/lwip_napt.h"
+#include "dhcpserver/dhcpserver.h"
+#include "dhcpserver/dhcpserver_options.h"
 #include "bitstream.h"
 
-// Wi-Fi Access Point Credentials
+// HOST AP CREDENTIALS - CHANGE THIS
+// Upstream Wi-Fi Access Point (Internet Source)
+const char* STA_SSID = "XXXXXXXXX";
+const char* STA_PASS = "XXXXXXXXX";
+
+// Wi-Fi Access Point Credentials (TURBO-CPP hotspot) - CHANGE THIS
 const char* AP_SSID = "TURBO-CPP";
 const char* AP_PASS = "12345678";
 
@@ -56,6 +65,77 @@ uint8_t fpgaXferReg(uint8_t addr, uint8_t val, bool isWrite) {
   return (uint8_t)(resp & 0xFF);
 }
 
+// --- Wi-Fi AP + STA + NAPT Internet Bridge ---
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.printf("STA Disconnected, reason code: %d\n", info.wifi_sta_disconnected.reason);
+  }
+}
+
+void setupWiFiBridge() {
+  WiFi.onEvent(onWiFiEvent);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+
+  // Clear any stale STA session before connecting
+  WiFi.disconnect(true, true);
+  delay(100);
+
+  IPAddress apIP(192, 168, 42, 1);
+  IPAddress netMask(255, 255, 255, 0);
+  WiFi.softAPConfig(apIP, apIP, netMask);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  delay(100);
+
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+
+  WiFi.begin(STA_SSID, STA_PASS);
+  Serial.print("Connecting to upstream Wi-Fi: ");
+  Serial.println(STA_SSID);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("STA Connected! IP: %s | GW: %s | DNS: %s | Ch: %d\n",
+                  WiFi.localIP().toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.dnsIP(0).toString().c_str(),
+                  WiFi.channel());
+
+    esp_netif_t* ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (ap_netif != nullptr) {
+      esp_netif_dns_info_t dns_info;
+      IPAddress upstreamDns = WiFi.dnsIP(0);
+      if (upstreamDns == IPAddress(0, 0, 0, 0)) {
+        upstreamDns = IPAddress(8, 8, 8, 8);
+      }
+      dns_info.ip.u_addr.ip4.addr = (uint32_t)upstreamDns;
+      dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+
+      esp_netif_dhcps_stop(ap_netif);
+      dhcps_offer_t dhcps_dns_value = OFFER_DNS;
+      esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+                             &dhcps_dns_value, sizeof(dhcps_dns_value));
+      esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns_info);
+      esp_netif_dhcps_start(ap_netif);
+
+      esp_err_t err = esp_netif_napt_enable(ap_netif);
+      Serial.printf("NAPT enable result: %s (%d)\n", esp_err_to_name(err), err);
+    }
+  } else {
+    Serial.printf("STA NOT connected! WiFi.status() = %d\n", WiFi.status());
+  }
+
+  Serial.print("TURBO-CPP AP IP: ");
+  Serial.println(WiFi.softAPIP());
+}
+
 // --- Enhanced Embedded C++ Subset Interpreter + BGI Graphics + Syntax Validator ---
 #define MAX_VARS 96
 #define MAX_ARRAYS 16
@@ -94,9 +174,9 @@ struct CVar {
   String name;
   long val;
   int scope;
-  int typeIdx;     // -1 = scalar, >=0 = struct/class instance (val holds virtual pointer)
-  bool isPtr;      // true if declared with '*'
-  int pointeeType; // -1 = scalar, >=0 = struct/class type
+  int typeIdx;
+  bool isPtr;
+  int pointeeType;
   bool isConst;
 };
 
@@ -126,6 +206,7 @@ class MiniCInterpreter {
   int currentScope;
   bool returning;
   bool loopBreak = false;
+  bool loopContinue = false;
   long returnVal;
 
   bool dryRun;
@@ -467,7 +548,7 @@ class MiniCInterpreter {
           skipWS();
           if (!matchChar(')')) {
             do {
-              if (!match("int") && !match("long") && !match("char")) {
+              if (!match("int") && !match("long") && !match("char") && !match("bool")) {
                 fail("Invalid constructor parameter in '" + tname + "'");
                 return;
               }
@@ -488,7 +569,7 @@ class MiniCInterpreter {
       }
       pos = savedCtor;
 
-      if (match("void") || match("int") || match("long") || match("char")) {
+      if (match("void") || match("int") || match("long") || match("char") || match("bool")) {
         while (matchChar('*')) {}
         String memberName = parseIdent();
         if (memberName.length() == 0) { fail("Expected member name"); return; }
@@ -501,7 +582,7 @@ class MiniCInterpreter {
             skipWS();
             if (!matchChar(')')) {
               do {
-                if (match("int") || match("long") || match("char") || match("void")) {
+                if (match("int") || match("long") || match("char") || match("bool") || match("void")) {
                   while (matchChar('*')) {}
                   String pn = parseIdent();
                   if (pn.length() > 0 && m.paramCount < 6) m.params[m.paramCount++] = pn;
@@ -600,7 +681,7 @@ class MiniCInterpreter {
   long evalPrimary() {
     skipWS();
     if (matchChar('(')) {
-      long v = evalOr();
+      long v = evalExpr();
       expectChar(')', "Missing ')' in expression");
       return v;
     }
@@ -612,6 +693,19 @@ class MiniCInterpreter {
     if (src[pos] == '+' && src[pos + 1] == '+') {
       pos += 2;
       String id = parseIdent();
+      if (id.length() == 0) { fail("Expected identifier after '++'"); return 0; }
+      if (matchChar('[')) {
+        long idx = evalExpr();
+        expectChar(']', "Missing ']' in ++ expression");
+        CArray* arr = getArray(id);
+        if (!arr) { fail("Undefined array '" + id + "'"); return 0; }
+        if (dryRun) return 0;
+        if (idx >= 0 && idx < arr->size) {
+          int slot = arr->baseSlot + (int)idx * arr->stride;
+          return ++vmem[slot];
+        }
+        return 0;
+      }
       if (!varExists(id)) { fail("Undefined symbol '" + id + "'"); return 0; }
       long v = getVar(id) + 1;
       if (!dryRun) setVar(id, v);
@@ -620,6 +714,19 @@ class MiniCInterpreter {
     if (src[pos] == '-' && src[pos + 1] == '-') {
       pos += 2;
       String id = parseIdent();
+      if (id.length() == 0) { fail("Expected identifier after '--'"); return 0; }
+      if (matchChar('[')) {
+        long idx = evalExpr();
+        expectChar(']', "Missing ']' in -- expression");
+        CArray* arr = getArray(id);
+        if (!arr) { fail("Undefined array '" + id + "'"); return 0; }
+        if (dryRun) return 0;
+        if (idx >= 0 && idx < arr->size) {
+          int slot = arr->baseSlot + (int)idx * arr->stride;
+          return --vmem[slot];
+        }
+        return 0;
+      }
       if (!varExists(id)) { fail("Undefined symbol '" + id + "'"); return 0; }
       long v = getVar(id) - 1;
       if (!dryRun) setVar(id, v);
@@ -628,7 +735,7 @@ class MiniCInterpreter {
 
     if (match("new")) {
       int tidx = -1;
-      if (!match("int") && !match("long") && !match("char")) {
+      if (!match("int") && !match("long") && !match("char") && !match("bool")) {
         String tname = parseIdent();
         tidx = findType(tname);
         if (tidx < 0) { fail("Unknown type '" + tname + "' after new"); return 0; }
@@ -646,7 +753,7 @@ class MiniCInterpreter {
         skipWS();
         if (!matchChar(')')) {
           do {
-            if (ctorArgc < 8) ctorArgs[ctorArgc++] = evalOr();
+            if (ctorArgc < 8) ctorArgs[ctorArgc++] = evalExpr();
           } while (matchChar(','));
           expectChar(')', "Missing ')' in new constructor");
         }
@@ -690,13 +797,15 @@ class MiniCInterpreter {
       int tidx = findType(t);
       long sz = 4;
       if (tidx >= 0) sz = types[tidx].totalSlots;
-      else if (t == "char") sz = 1;
+      else if (t == "char" || t == "bool") sz = 1;
       else if (t == "int" || t == "long") sz = 4;
       while (pos < len && src[pos] != ')') pos++;
       expectChar(')', "sizeof missing ')'");
       return sz;
     }
 
+    if (match("true")) return 1;
+    if (match("false")) return 0;
     if (match("nullptr") || match("NULL")) return 0;
 
     if (src[pos] == '\'') {
@@ -740,7 +849,7 @@ class MiniCInterpreter {
       skipWS();
       if (!matchChar(')')) {
         do {
-          if (argc < 8) args[argc++] = evalOr();
+          if (argc < 8) args[argc++] = evalExpr();
         } while (matchChar(','));
         expectChar(')', "Function call missing ')'");
       }
@@ -778,10 +887,27 @@ class MiniCInterpreter {
     }
 
     if (matchChar('[')) {
-      long idx = evalOr();
+      long idx = evalExpr();
       expectChar(']', "Missing ']' in array subscript");
       CArray* arr = getArray(id);
       if (!arr) { fail("Undefined symbol '" + id + "'"); return 0; }
+      skipWS();
+      if (src[pos] == '+' && src[pos + 1] == '+') {
+        pos += 2;
+        if (dryRun || idx < 0 || idx >= arr->size) return 0;
+        int slot = arr->baseSlot + (int)idx * arr->stride;
+        long oldV = vmem[slot];
+        vmem[slot] = oldV + 1;
+        return oldV;
+      }
+      if (src[pos] == '-' && src[pos + 1] == '-') {
+        pos += 2;
+        if (dryRun || idx < 0 || idx >= arr->size) return 0;
+        int slot = arr->baseSlot + (int)idx * arr->stride;
+        long oldV = vmem[slot];
+        vmem[slot] = oldV - 1;
+        return oldV;
+      }
       if (dryRun) return 0;
       if (idx >= 0 && idx < arr->size) {
         int slot = arr->baseSlot + (int)idx * arr->stride;
@@ -809,7 +935,7 @@ class MiniCInterpreter {
         skipWS();
         if (!matchChar(')')) {
           do {
-            if (argc < 8) args[argc++] = evalOr();
+            if (argc < 8) args[argc++] = evalExpr();
           } while (matchChar(','));
           expectChar(')', "Method call missing ')'");
         }
@@ -821,6 +947,23 @@ class MiniCInterpreter {
 
       int off = findFieldOffset(tIdx, member);
       if (off < 0) { fail("Unknown member '" + member + "'"); return 0; }
+      skipWS();
+      if (src[pos] == '+' && src[pos + 1] == '+') {
+        pos += 2;
+        if (dryRun || !isVPtr(baseAddr)) return 0;
+        int slot = vptrToSlot(baseAddr) + off;
+        long oldV = vmem[slot];
+        vmem[slot] = oldV + 1;
+        return oldV;
+      }
+      if (src[pos] == '-' && src[pos + 1] == '-') {
+        pos += 2;
+        if (dryRun || !isVPtr(baseAddr)) return 0;
+        int slot = vptrToSlot(baseAddr) + off;
+        long oldV = vmem[slot];
+        vmem[slot] = oldV - 1;
+        return oldV;
+      }
       if (dryRun || !isVPtr(baseAddr)) return 0;
       return vmem[vptrToSlot(baseAddr) + off];
     }
@@ -955,8 +1098,20 @@ class MiniCInterpreter {
     return v;
   }
 
+  long evalTernary() {
+    long cond = evalOr();
+    skipWS();
+    if (!hasError && matchChar('?')) {
+      long tVal = evalExpr();
+      expectChar(':', "Expected ':' in ternary expression");
+      long fVal = evalExpr();
+      return cond ? tVal : fVal;
+    }
+    return cond;
+  }
+
   long evalExpr() {
-    return evalOr();
+    return evalTernary();
   }
 
   String parseStringLiteral() {
@@ -1120,7 +1275,7 @@ class MiniCInterpreter {
     outTypeIdx = -1;
     outIsPtr = false;
     outIsConst = match("const");
-    if (match("int") || match("long") || match("char")) {
+    if (match("int") || match("long") || match("char") || match("bool")) {
       outTypeIdx = -1;
     } else {
       String t = parseIdent();
@@ -1211,7 +1366,7 @@ class MiniCInterpreter {
           skipWS();
           if (!matchChar(')')) {
             do {
-              if (ctorArgc < 8) ctorArgs[ctorArgc++] = evalOr();
+              if (ctorArgc < 8) ctorArgs[ctorArgc++] = evalExpr();
             } while (matchChar(','));
             expectChar(')', "Missing ')' in constructor arguments");
           }
@@ -1300,7 +1455,7 @@ class MiniCInterpreter {
   }
 
   void execStatement() {
-    if (breakFlag || returning || hasError || loopBreak) return;
+    if (breakFlag || returning || hasError || loopBreak || loopContinue) return;
     skipWS();
     if (pos >= len) return;
     currentLine = lineAtOffset(pos);
@@ -1353,6 +1508,12 @@ class MiniCInterpreter {
       return;
     }
 
+    if (match("continue")) {
+      expectChar(';', "Statement missing ;");
+      if (!dryRun) loopContinue = true;
+      return;
+    }
+
     if (match("switch")) { handleSwitch(); return; }
 
     if (match("do")) {
@@ -1368,9 +1529,11 @@ class MiniCInterpreter {
       }
       while (!breakFlag && !returning && !loopBreak) {
         pos = bodyPos;
+        loopContinue = false;
         execStatement();
         yield();
         if (breakFlag || returning || loopBreak) break;
+        loopContinue = false;
         if (!match("while")) { fail("Expected 'while' after 'do'"); return; }
         expectChar('(', "do-while missing '('");
         long cond = evalExpr();
@@ -1380,6 +1543,7 @@ class MiniCInterpreter {
       }
       if (loopBreak) {
         loopBreak = false;
+        loopContinue = false;
         pos = bodyPos;
         skipStatement();
         if (match("while")) {
@@ -1424,14 +1588,17 @@ class MiniCInterpreter {
       int bodyPos = pos;
       while (cond && !breakFlag && !returning && !loopBreak) {
         pos = bodyPos;
+        loopContinue = false;
         execStatement();
         yield();
         if (breakFlag || returning || loopBreak) break;
+        loopContinue = false;
         pos = condPos;
         cond = evalExpr();
         matchChar(')');
       }
       loopBreak = false;
+      loopContinue = false;
       pos = bodyPos;
       skipStatement();
       return;
@@ -1459,9 +1626,11 @@ class MiniCInterpreter {
       int bodyPos = pos;
       while (cond && !breakFlag && !returning && !loopBreak) {
         pos = bodyPos;
+        loopContinue = false;
         execStatement();
         yield();
         if (breakFlag || returning || loopBreak) break;
+        loopContinue = false;
         pos = iterPos;
         skipWS();
         if (src[pos] != ')') evalAssignmentOrExpr();
@@ -1470,6 +1639,7 @@ class MiniCInterpreter {
         cond = (src[pos] != ';') ? evalExpr() : 1;
       }
       loopBreak = false;
+      loopContinue = false;
       pos = bodyPos;
       skipStatement();
       popScope(savedScope);
@@ -1789,7 +1959,7 @@ class MiniCInterpreter {
   }
 
   void execBlock(int endPos) {
-    while (pos < endPos && !breakFlag && !returning && !hasError && !loopBreak) {
+    while (pos < endPos && !breakFlag && !returning && !hasError && !loopBreak && !loopContinue) {
       skipWS();
       if (pos >= endPos) break;
       execStatement();
@@ -1905,6 +2075,7 @@ public:
     len = code.length();
     hasError = false;
     loopBreak = false;
+    loopContinue = false;
     compileErrMsg = "";
     compileErrLine = 0;
 
@@ -1999,6 +2170,7 @@ public:
     hasError = false;
     returning = false;
     loopBreak = false;
+    loopContinue = false;
     debugCallDepth = 0;
 
     parseTopLevelDeclarations(false);
@@ -2025,107 +2197,172 @@ public:
 
 MiniCInterpreter cEngine;
 
-// --- Turbo C++ 3.0 classic blue IDE + high-DPI BGI canvas ---
+// Classic Turbo C++ SVG Favicon
+const char tc_favicon_svg[] PROGMEM = R"rawliteral(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="4" fill="#0000aa"/><rect x="3" y="3" width="26" height="26" fill="none" stroke="#55ffff" stroke-width="2"/><rect x="5" y="5" width="22" height="6" fill="#c0c0c0"/><text x="16" y="23" text-anchor="middle" fill="#ffff55" font-family="Courier New, monospace" font-weight="900" font-size="14">TC</text></svg>)rawliteral";
+
+// --- Turbo C++ 3.0 Full 90s CRT Monitor Edition ---
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>Turbo C++ 3.0 // SHRIKE-FI</title>
+  <title>Turbo C++ 3.0 // PICORV32 CRT</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%230000aa'/%3E%3Crect x='3' y='3' width='26' height='26' fill='none' stroke='%2355ffff' stroke-width='2'/%3E%3Crect x='5' y='5' width='22' height='6' fill='%23c0c0c0'/%3E%3Ctext x='16' y='23' text-anchor='middle' fill='%23ffff55' font-family='Courier New, monospace' font-weight='900' font-size='14'%3ETC%3C/text%3E%3C/svg%3E">
   <style>
+    :root {
+      --dos-font: 'Courier New', Courier, monospace;
+      --code-size: clamp(22px, 2.8vw, 30px);
+      --menu-size: clamp(18px, 2.2vw, 24px);
+      --footer-size: clamp(17px, 2.1vw, 23px);
+      --ui-size: clamp(16px, 2.0vw, 21px);
+    }
+
     * { box-sizing: border-box; user-select: none; }
     body {
-      margin: 0; height: 100dvh; background: #000;
-      font-family: 'Courier New', Courier, monospace;
+      margin: 0; height: 100dvh; background: #0a0a0a;
+      font-family: var(--dos-font);
+      font-weight: 900;
       display: flex; flex-direction: column; overflow: hidden;
     }
 
+    @keyframes crtPowerOn {
+      0% { transform: scaleY(0.01) scaleX(0.2); filter: brightness(3); }
+      45% { transform: scaleY(0.02) scaleX(1.0); filter: brightness(2.2); }
+      100% { transform: scaleY(1) scaleX(1); filter: brightness(1); }
+    }
+
+    @keyframes dosCaretBlink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    #crt-tube {
+      flex: 1; display: flex; flex-direction: column; overflow: hidden;
+      background: #0000aa;
+      border-radius: 16px;
+      border: 4px solid #222222;
+      box-shadow: inset 0 0 28px rgba(0, 0, 0, 0.72), 0 0 18px rgba(0, 0, 0, 0.9);
+      animation: crtPowerOn 0.36s ease-out;
+      position: relative;
+    }
+
+    /* Curved CRT glass sheen */
+    body.crt-mode #crt-tube::before {
+      content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 998;
+      border-radius: 16px;
+      background: linear-gradient(135deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 42%);
+    }
+
+    /* Subtle horizontal CRT scanlines + soft tube vignette */
     body.crt-mode::after {
       content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 999;
-      background: linear-gradient(rgba(18,16,16,0) 50%, rgba(0,0,0,0.07) 50%);
-      background-size: 100% 3px;
-      box-shadow: inset 0 0 36px rgba(0,0,0,0.28);
+      background:
+        repeating-linear-gradient(
+          to bottom,
+          rgba(0, 0, 0, 0.12) 0px,
+          rgba(0, 0, 0, 0.12) 1px,
+          rgba(255, 255, 255, 0.015) 2px,
+          rgba(0, 0, 0, 0.0) 4px
+        ),
+        radial-gradient(
+          ellipse at center,
+          rgba(0, 0, 0, 0) 64%,
+          rgba(0, 0, 0, 0.24) 88%,
+          rgba(0, 0, 0, 0.62) 100%
+        );
+      box-shadow: inset 0 0 36px rgba(0, 0, 0, 0.55);
     }
 
     #dos-boot {
-      position: fixed; inset: 0; background: #000; color: #cccccc;
-      padding: 18px; font-size: 15px; line-height: 1.45;
+      position: fixed; inset: 0; background: #000; color: #ffffff;
+      padding: 18px; font-size: var(--code-size); line-height: 1.24; font-weight: 900;
       z-index: 500; white-space: pre-wrap;
     }
+
+    /* Big, bold classic DOS top menu bar */
     #menubar {
-      background: #c0c0c0; color: #000; height: 26px;
-      border-bottom: 2px solid #ffffff;
-      display: flex; align-items: center; padding: 0 8px;
-      font-size: 14px; font-weight: bold; gap: 14px;
-      flex-shrink: 0;
+      background: #c0c0c0; color: #000; min-height: 40px;
+      border-top: 2px solid #ffffff;
+      border-bottom: 3px solid #ffffff;
+      display: flex; align-items: center; padding: 3px 10px;
+      font-size: var(--menu-size); font-weight: 900; gap: 12px;
+      flex-shrink: 0; overflow-x: auto;
     }
-    .menu-item { cursor: pointer; padding: 2px 7px; position: relative; }
-    .menu-item:hover, .menu-item.active { background: #000080; color: #fff; }
-    .hk { color: #aa0000; }
+    .menu-item {
+      cursor: pointer; padding: 4px 10px; position: relative;
+      white-space: nowrap; font-weight: 900; letter-spacing: 0.3px;
+    }
+    .menu-item:hover, .menu-item.active {
+      background: #000080; color: #ffffff;
+      box-shadow: 3px 3px 0 #000000;
+    }
+    .hk { color: #aa0000; font-weight: 900; }
     .menu-item:hover .hk, .menu-item.active .hk { color: #ffff55; }
 
     .dropdown {
-      display: none; position: absolute; top: 22px; left: 0;
-      background: #c0c0c0; color: #000; border: 2px solid #ffffff;
-      box-shadow: 6px 6px 0 rgba(0,0,0,0.75); min-width: 265px; z-index: 50;
-      padding: 4px 0;
+      display: none; position: fixed; top: 44px; left: 12px;
+      background: #c0c0c0; color: #000; border: 3px solid #ffffff;
+      box-shadow: 8px 8px 0 #000000; min-width: 320px; max-width: 94vw; z-index: 50;
+      padding: 5px 0;
     }
     .menu-item.active .dropdown { display: block; }
     .dd-row {
-      padding: 4px 12px; display: flex; justify-content: space-between;
-      font-size: 13px; cursor: pointer;
+      padding: 7px 14px; display: flex; justify-content: space-between;
+      font-size: var(--menu-size); font-weight: 900; cursor: pointer;
     }
     .dd-row:hover { background: #000080; color: #fff; }
-    .dd-sep { border-top: 1px solid #555; margin: 3px 6px; }
+    .dd-sep { border-top: 2px solid #555; margin: 4px 6px; }
 
     #desktop {
-      flex: 1; background: #0000aa; padding: 4px;
+      flex: 1; background: #0000aa; padding: 5px;
       display: flex; flex-direction: column; position: relative; overflow: hidden;
-      gap: 4px;
+      gap: 5px;
     }
     #win-frame {
-      flex: 1; border: 2px solid #55ffff; position: relative;
+      flex: 1; border: 3px double #55ffff; position: relative;
       display: flex; flex-direction: column; overflow: hidden;
       background: #0000aa;
-      box-shadow: 4px 4px 0 rgba(0,0,0,0.45);
+      box-shadow: 6px 6px 0 #000000;
     }
     #win-title {
       background: #0000aa; color: #ffffff; text-align: center;
-      font-size: 13px; font-weight: bold; padding: 2px 8px;
-      border-bottom: 1px solid #55ffff; display: flex; justify-content: space-between;
+      font-size: var(--ui-size); font-weight: 900; padding: 3px 10px;
+      border-bottom: 2px solid #55ffff; display: flex; justify-content: space-between;
+      align-items: center;
     }
     .win-glyph { color: #55ff55; cursor: pointer; }
+    .win-num { color: #ffff55; margin-right: 8px; }
 
     #file-tabs {
-      min-height: 25px; display: flex; align-items: stretch; gap: 2px;
-      overflow-x: auto; background: #000080; border-bottom: 1px solid #55ffff;
+      min-height: 32px; display: flex; align-items: stretch; gap: 3px;
+      overflow-x: auto; background: #000080; border-bottom: 2px solid #55ffff;
       scrollbar-width: thin; flex-shrink: 0;
     }
     .file-tab {
-      border: 1px solid #55aaaa; border-bottom: 0; background: #0000aa;
-      color: #cccccc; padding: 4px 8px; font: bold 11px 'Courier New', monospace;
+      border: 2px solid #55aaaa; border-bottom: 0; background: #0000aa;
+      color: #ffffff; padding: 4px 10px; font: 900 16px var(--dos-font);
       white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
     }
     .file-tab.active { background: #0000aa; color: #ffff55; border-color: #ffffff; }
     .file-tab.dirty .tab-name::after { content: ' *'; color: #ffff55; }
     .tab-close {
-      color: #ff9999; font-weight: bold; padding: 0 2px; border-radius: 2px;
+      color: #ff7777; font-weight: 900; padding: 0 3px; border-radius: 2px;
     }
     .tab-close:hover { background: #aa0000; color: #ffffff; }
-    .dd-row .hint { color: #555; font-size: 11px; margin-left: 18px; }
+    .dd-row .hint { color: #333; font-size: 15px; margin-left: 18px; }
     .dd-row:hover .hint { color: #ffff55; }
     #editor-body {
       flex: 1; display: flex; position: relative; overflow: hidden;
       background: #0000aa;
     }
     #gutter {
-      width: 48px; background: #000080; color: #55aaaa;
-      border-right: 1px solid #00aaaa; padding: 10px 6px 10px 2px;
-      text-align: right; font-size: 15px; line-height: 1.38;
+      width: 68px; background: #000080; color: #55ffff;
+      border-right: 2px solid #00aaaa; padding: 12px 8px;
+      text-align: right; font-size: var(--code-size); line-height: 1.24; font-weight: 900;
       overflow: hidden; white-space: pre; flex-shrink: 0; cursor: pointer;
     }
     .g-ln { display: block; }
-    .g-ln.bp { background: #aa0000; color: #ffff55; font-weight: bold; }
+    .g-ln.bp { background: #aa0000; color: #ffff55; font-weight: 900; }
     body.hide-lines #gutter { display: none; }
     body.zoom-editor #msg-pane { display: none; }
 
@@ -2133,87 +2370,133 @@ const char index_html[] PROGMEM = R"rawliteral(
       flex: 1; position: relative; overflow: hidden; background: #0000aa;
     }
     #highlight-layer, #code-input {
-      position: absolute; inset: 0; margin: 0; padding: 10px 12px;
-      font-family: 'Courier New', Courier, monospace;
-      font-size: 15px; line-height: 1.38; letter-spacing: 0;
+      position: absolute; inset: 0; margin: 0; padding: 12px 14px;
+      font-family: var(--dos-font);
+      font-size: var(--code-size); line-height: 1.24; font-weight: 900; letter-spacing: 0;
       white-space: pre; overflow: auto; border: none; outline: none;
       tab-size: 4;
     }
     #highlight-layer {
       color: #ffff55; pointer-events: none; z-index: 1;
+      text-shadow: 0 0 2px rgba(255, 255, 85, 0.25);
     }
     #code-input {
-      background: transparent; color: transparent; caret-color: #ffffff;
+      background: transparent; color: transparent; caret-color: transparent;
       resize: none; z-index: 2; user-select: text;
     }
-    .sy-kw { color: #ffffff; font-weight: bold; }
-    .sy-pp { color: #55ff55; }
-    .sy-str { color: #55ffff; }
-    .sy-num { color: #ff55ff; }
-    .sy-com { color: #aaaaaa; font-style: italic; }
+    .dos-caret {
+      display: inline-block;
+      background: #55ff55;
+      color: #0000aa;
+      animation: dosCaretBlink 0.9s steps(1) infinite;
+    }
+    .dos-caret.ins-mode {
+      background: transparent;
+      color: inherit;
+      border-bottom: 4px solid #ffffff;
+    }
+
+    /* Classic Borland cyan vertical scrollbar strip */
+    #dos-vscroll {
+      width: 20px; background: #00aaaa; color: #000080;
+      border-left: 2px solid #55ffff;
+      display: flex; flex-direction: column; justify-content: space-between;
+      align-items: center; font-size: 14px; font-weight: 900;
+      padding: 2px 0; flex-shrink: 0;
+    }
+    .vs-thumb {
+      width: 100%; text-align: center; background: #000080; color: #55ffff;
+      padding: 4px 0;
+    }
+
+    .sy-kw { color: #ffffff; font-weight: 900; text-shadow: 0 0 2px rgba(255, 255, 255, 0.3); }
+    .sy-pp { color: #55ff55; font-weight: 900; }
+    .sy-str { color: #55ffff; font-weight: 900; }
+    .sy-num { color: #ff77ff; font-weight: 900; }
+    .sy-com { color: #cccccc; font-weight: 900; }
     .err-line {
       background: #aa0000; color: #ffffff !important;
       display: inline-block; width: 100%;
     }
 
+    /* Big, bold window & DOS status footers with classic cyan scroll strip */
     #win-footer {
-      background: #0000aa; color: #55ffff; font-size: 12px;
-      padding: 2px 10px; border-top: 1px solid #55ffff;
-      display: flex; justify-content: space-between;
+      background: #000080; color: #ffff55; font-size: var(--footer-size); font-weight: 900;
+      padding: 4px 12px; border-top: 2px solid #55ffff;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .wf-left { display: flex; align-items: center; gap: 10px; }
+    .ins-badge {
+      background: #00aaaa; color: #000000; padding: 1px 6px;
+      cursor: pointer; border: 1px solid #ffffff;
+    }
+    .hscroll-bar {
+      flex: 1; background: #00aaaa; color: #000080; text-align: center;
+      font-size: 14px; letter-spacing: 1px; padding: 1px 6px;
+      overflow: hidden; white-space: nowrap;
     }
 
     #msg-pane {
-      height: 76px; background: #00aaaa; color: #000000;
-      border: 2px solid #ffffff; display: flex; flex-direction: column;
-      box-shadow: 4px 4px 0 rgba(0,0,0,0.45);
+      height: 94px; background: #00aaaa; color: #000000;
+      border: 3px double #ffffff; display: flex; flex-direction: column;
+      box-shadow: 6px 6px 0 #000000;
     }
     #msg-title {
       background: #000080; color: #ffffff; text-align: center;
-      font-size: 12px; font-weight: bold; border-bottom: 1px solid #ffffff;
-      padding: 1px 6px; display: flex; justify-content: space-between;
+      font-size: var(--ui-size); font-weight: 900; border-bottom: 2px solid #ffffff;
+      padding: 2px 8px; display: flex; justify-content: space-between;
     }
     #msg-log {
-      flex: 1; padding: 4px 10px; font-size: 12px; font-weight: bold;
+      flex: 1; padding: 5px 10px; font-size: var(--ui-size); font-weight: 900;
       overflow-y: auto; white-space: pre-wrap; color: #000055;
       background: #00aaaa;
     }
     #statusbar {
-      background: #c0c0c0; color: #000; height: 28px;
-      border-top: 2px solid #ffffff;
-      display: flex; align-items: center; padding: 0 6px;
-      font-size: 12px; font-weight: bold; gap: 6px; overflow-x: auto;
-      justify-content: space-between; flex-shrink: 0;
+      background: #c0c0c0; color: #000; min-height: 40px;
+      border-top: 3px solid #ffffff;
+      display: flex; align-items: center; padding: 3px 10px;
+      font-size: var(--footer-size); font-weight: 900; gap: 12px; overflow-x: auto;
+      justify-content: flex-start; flex-shrink: 0;
     }
-    .sb-group { display: flex; align-items: center; gap: 6px; }
-    .sb-btn { cursor: pointer; padding: 2px 5px; white-space: nowrap; }
+    .sb-btn {
+      cursor: pointer; padding: 3px 8px; white-space: nowrap; font-weight: 900;
+    }
+    .sb-btn:hover { background: #000080; color: #ffffff; }
     .sb-btn:active { background: #00aa00; color: #fff; }
 
     .modal-backdrop {
       display: none; position: fixed; inset: 0;
-      background: rgba(0,0,0,0.45); z-index: 300;
+      background: rgba(0,0,0,0.65); z-index: 300;
       justify-content: center; align-items: center;
     }
     .modal-box {
-      background: #aaaaaa; color: #000; border: 2px solid #ffffff;
-      box-shadow: 10px 10px 0 #000; min-width: 320px; max-width: 92vw;
+      background: #c0c0c0; color: #000; border: 3px solid #ffffff;
+      box-shadow: 12px 12px 0 #000; min-width: 340px; max-width: 92vw;
       padding: 4px;
     }
-    .modal-inner { border: 2px solid #000; padding: 12px 16px; }
+    .modal-inner { border: 3px double #000; padding: 14px 18px; }
     .modal-title {
       background: #000080; color: #fff; text-align: center;
-      font-weight: bold; padding: 2px; margin: -12px -16px 10px -16px;
+      font-size: var(--menu-size); font-weight: 900; padding: 4px; margin: -14px -18px 12px -18px;
     }
+    .tc-about-card {
+      background: #0000aa; color: #ffff55; border: 3px double #ffffff;
+      padding: 12px 14px; font-size: 17px; font-weight: 900; line-height: 1.45;
+      text-align: center; box-shadow: inset 0 0 0 2px #55ffff;
+    }
+    .tc-about-hi { color: #ffffff; }
+    .tc-about-cy { color: #55ffff; }
     .tc-btn {
-      background: #00aa00; color: #fff; border: none;
-      padding: 5px 16px; font-family: inherit; font-weight: bold;
-      box-shadow: 3px 3px 0 #000; cursor: pointer; margin-top: 10px;
+      background: #00aa00; color: #fff; border: 2px solid #ffffff;
+      padding: 6px 18px; font-family: inherit; font-size: var(--ui-size); font-weight: 900;
+      box-shadow: 5px 5px 0 #000; cursor: pointer; margin-top: 10px;
     }
     .tc-btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 #000; }
-    #code-input.debug-current { outline: 2px solid #ffff00; }
+    #code-input.debug-current { outline: 3px solid #ffff00; }
 
     #dos-screen {
       display: none; position: fixed; inset: 0; background: #000000;
-      color: #cccccc; font-family: 'Courier New', Courier, monospace;
+      color: #ffffff; font-family: var(--dos-font);
       padding: 12px; flex-direction: column; z-index: 200;
     }
     #bgi-wrap {
@@ -2222,7 +2505,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
     #bgi-canvas {
       background: #000000;
-      border: 2px solid #55ffff;
+      border: 3px solid #55ffff;
       box-sizing: content-box;
       width: min(640px, calc(100vw - 36px));
       height: auto;
@@ -2235,31 +2518,34 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
     #dos-output {
       flex: 1; overflow-y: auto; white-space: pre-wrap;
-      font-size: 15px; line-height: 1.38; user-select: text;
+      font-size: var(--code-size); line-height: 1.24; font-weight: 900;
+      user-select: text;
     }
     #dos-input-row {
       display: none; align-items: center; margin-top: 6px;
-      border-top: 1px dashed #444; padding-top: 4px;
+      border-top: 2px dashed #666; padding-top: 6px;
     }
     #dos-stdin {
-      background: transparent; border: none; color: #55ff55;
-      font-family: inherit; font-size: 15px; outline: none; flex: 1;
+      background: transparent; border: none; color: #ffff55;
+      font-family: inherit; font-size: var(--code-size); font-weight: 900; outline: none; flex: 1;
     }
     #dos-bar {
-      background: #0000aa; color: #ffff55; padding: 4px 10px;
-      font-size: 12px; display: flex; justify-content: space-between;
+      background: #0000aa; color: #ffff55; padding: 6px 10px;
+      font-size: var(--footer-size); font-weight: 900; display: flex; justify-content: space-between;
       align-items: center; margin-top: 8px; flex-wrap: wrap; gap: 6px;
+      border-top: 2px solid #55ffff;
     }
     .piano-keys { display: flex; gap: 4px; flex-wrap: wrap; }
     .pk-btn {
-      background: #cccccc; color: #000; border: 1px solid #fff;
-      padding: 2px 7px; font-family: inherit; font-weight: bold;
-      font-size: 11px; cursor: pointer;
+      background: #c0c0c0; color: #000; border: 2px solid #fff;
+      padding: 3px 8px; font-family: inherit; font-weight: 900;
+      font-size: 15px; cursor: pointer;
     }
     .pk-btn:active { background: #ffff55; }
   </style>
 </head>
 <body class="crt-mode">
+  <div id="crt-tube">
   <div id="dos-boot"></div>
 
   <div id="menubar">
@@ -2271,7 +2557,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         <div class="dd-row" onclick="loadSample('OOP')"><span>Demo: Class, Ctor &amp; new/ptr</span></div>
         <div class="dd-row" onclick="loadSample('PIANO')"><span>Demo: Mini Piano (BGI+Sound)</span></div>
         <div class="dd-row" onclick="loadSample('BGI')"><span>Demo: EGA/VGA BGI Graphics</span></div>
-        <div class="dd-row" onclick="loadSample('FPGA')"><span>Demo: FPGA Bus Sweep</span></div>
+        <div class="dd-row" onclick="loadSample('FPGA')"><span>Demo: PICORV32 Bus Sweep</span></div>
         <div class="dd-row" onclick="loadSample('EULER')"><span>Demo: Project Euler #1</span></div>
         <div class="dd-row" onclick="loadSample('SOUND')"><span>Demo: PC Speaker Synth</span></div>
         <div class="dd-row" onclick="loadSample('INPUT')"><span>Demo: Interactive scanf()</span></div>
@@ -2307,7 +2593,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         <div class="dd-row" onclick="showHelp('overview')"><span>IDE Help</span><span>Alt+H</span></div>
         <div class="dd-row" onclick="showHelp('language')"><span>C/C++ Language Reference</span></div>
         <div class="dd-row" onclick="showHelp('libraries')"><span>Library Reference</span></div>
-        <div class="dd-row" onclick="showHelp('shrike')"><span>Shrike-Fi API</span></div>
+        <div class="dd-row" onclick="showHelp('picorv32')"><span>PICORV32 API</span></div>
         <div class="dd-row" onclick="showHelp('limits')"><span>Interpreter Notes</span></div>
       </div>
     </div>
@@ -2329,7 +2615,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         <div class="dd-row" onclick="debugStep()"><span>Step</span><span>Alt+I</span></div>
         <div class="dd-row" onclick="debugContinue()"><span>Continue</span><span>Alt+E</span></div>
         <div class="dd-sep"></div>
-        <div class="dd-row" onclick="inspectFpga()"><span>Inspect FPGA Regs</span><span>Alt+G</span></div>
+        <div class="dd-row" onclick="inspectFpga()"><span>Inspect Regs</span><span>Alt+G</span></div>
         <div class="dd-row" onclick="toggleLines()"><span>Toggle Line Numbers</span><span>Alt+L</span></div>
         <div class="dd-row" onclick="toggleCrt()"><span>Toggle VGA Scanlines</span><span>Alt+V</span></div>
         <div class="dd-row" onclick="toggleZoom()"><span>Zoom Editor</span><span>Alt+Z</span></div>
@@ -2340,9 +2626,9 @@ const char index_html[] PROGMEM = R"rawliteral(
   <div id="desktop" onclick="closeMenus()">
     <div id="win-frame">
       <div id="win-title">
-        <span class="win-glyph" title="Close Active Tab" onclick="closeTabByName(activeFile)">[&#9632;]</span>
+        <span class="win-glyph" title="Close Active Tab" onclick="closeTabByName(activeFile)">&#9556;&#9552;[&#9632;]&#9552;</span>
         <span id="fname-label">NONAME00.CPP</span>
-        <span class="win-glyph" title="Zoom Editor (Alt+Z)" onclick="toggleZoom()">[&#8597;]</span>
+        <span><span class="win-num" id="win-num">1</span><span class="win-glyph" title="Zoom Editor (Alt+Z)" onclick="toggleZoom()">&#9552;[&#8597;]&#9559;</span></span>
       </div>
       <div id="file-tabs" aria-label="Open source files"></div>
       <div id="editor-body">
@@ -2351,28 +2637,36 @@ const char index_html[] PROGMEM = R"rawliteral(
           <pre id="highlight-layer" aria-hidden="true"></pre>
           <textarea id="code-input" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
         </div>
+        <div id="dos-vscroll" aria-hidden="true">
+          <span>&#9650;</span>
+          <span class="vs-thumb">&#9608;</span>
+          <span>&#9660;</span>
+        </div>
       </div>
       <div id="win-footer">
-        <span id="cursor-pos">1:1</span>
-        <span>SHRIKE-FI // PICORV32 RISC-V BRIDGE</span>
+        <span class="wf-left">
+          <span id="cursor-pos">1:1</span>
+          <span class="ins-badge" id="ins-badge" title="Toggle Insert/Overwrite (Ins)" onclick="toggleOverwrite()">INS</span>
+        </span>
+        <span class="hscroll-bar">&#9668; &#9617;&#9617;&#9617; TURBO C++ // PICORV32 &#9617;&#9617;&#9617; &#9658;</span>
         <span id="ws-stat">LINK: UP</span>
       </div>
     </div>
 
     <div id="msg-pane">
       <div id="msg-title">
-        <span>[&#9632;]</span>
+        <span>&#9556;&#9552;[&#9632;]</span>
         <span>Message</span>
-        <span>[&#8595;]</span>
+        <span>[&#8595;]&#9552;&#9559;</span>
       </div>
-      <div id="msg-log">Borland Turbo C++ Version 3.0  Copyright (c) 1992 Borland International&#10;Ready. Type code or load a sample from the top-left menu.</div>
+      <div id="msg-log">Borland Turbo C++ Version 3.0  Copyright (c) 1992 Borland International&#10;PICORV32 Ready.</div>
     </div>
 
     <div id="modal" class="modal-backdrop">
       <div class="modal-box">
         <div class="modal-inner">
           <div class="modal-title" id="modal-title">Compiling</div>
-          <div id="modal-body" style="font-size:13px; line-height:1.5; white-space:pre-wrap;"></div>
+          <div id="modal-body" style="font-size:18px; font-weight:900; line-height:1.4; white-space:pre-wrap;"></div>
           <div style="text-align:center;">
             <button class="tc-btn" id="modal-ok" onclick="closeModal()">OK</button>
           </div>
@@ -2382,23 +2676,13 @@ const char index_html[] PROGMEM = R"rawliteral(
   </div>
 
   <div id="statusbar">
-    <div class="sb-group">
-      <span class="sb-btn" onclick="showHelp('overview')"><span class="hk">Alt+H</span> Help</span>
-      <span class="sb-btn" onclick="showTemplates()"><span class="hk">Alt+T</span> Templates</span>
-      <span class="sb-btn" onclick="projectManager()"><span class="hk">Alt+P</span> Project</span>
-      <span class="sb-btn" onclick="saveFilePrompt()"><span class="hk">Alt+S</span> Save</span>
-      <span class="sb-btn" onclick="openFileModal()"><span class="hk">Alt+O</span> Open</span>
-      <span class="sb-btn" onclick="compileCode()"><span class="hk">Alt+C</span> Compile</span>
-      <span class="sb-btn" onclick="runCode()"><span class="hk">Alt+R</span> Run</span>
-      <span class="sb-btn" onclick="showDosScreen()"><span class="hk">Alt+U</span> UserScr</span>
-    </div>
-    <div class="sb-group">
-      <span class="sb-btn" onclick="toggleZoom()"><span class="hk">Alt+Z</span> Zoom</span>
-      <span class="sb-btn" onclick="toggleLines()"><span class="hk">Alt+L</span> Lines</span>
-      <span class="sb-btn" onclick="toggleCrt()"><span class="hk">Alt+V</span> CRT</span>
-      <span class="sb-btn" id="sfx-btn" onclick="toggleSfx()"><span class="hk">Alt+M</span> SFX:ON</span>
-      <span class="sb-btn" onclick="toggleFullscreen()"><span class="hk">Alt+F</span> Full</span>
-    </div>
+    <span class="sb-btn" onclick="showHelp('overview')"><span class="hk">Alt+H</span> Help</span>
+    <span class="sb-btn" onclick="openFileModal()"><span class="hk">Alt+O</span> Open</span>
+    <span class="sb-btn" onclick="saveFilePrompt()"><span class="hk">Alt+S</span> Save</span>
+    <span class="sb-btn" onclick="compileCode()"><span class="hk">Alt+C</span> Compile</span>
+    <span class="sb-btn" onclick="runCode()"><span class="hk">Alt+R</span> Run</span>
+    <span class="sb-btn" onclick="toggleFullscreen()"><span class="hk">Alt+F</span> Fullscreen</span>
+  </div>
   </div>
 
   <div id="dos-screen">
@@ -2407,7 +2691,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     </div>
     <div id="dos-output">C:\TC\BIN&gt;</div>
     <div id="dos-input-row">
-      <span style="color:#55ff55;">&gt;&nbsp;</span>
+      <span style="color:#ffff55;">&gt;&nbsp;</span>
       <input id="dos-stdin" type="text" autocomplete="off">
     </div>
     <div id="dos-bar">
@@ -2424,8 +2708,8 @@ const char index_html[] PROGMEM = R"rawliteral(
         <button class="pk-btn" onclick="sendKeyAscii(113)">Q:QUIT</button>
       </div>
       <span>
-        <button class="tc-btn" style="margin:0; padding:2px 8px; background:#aa0000;" onclick="stopExec()">BREAK</button>
-        <button class="tc-btn" style="margin:0; padding:2px 8px;" onclick="hideDosScreen()">IDE (ESC)</button>
+        <button class="tc-btn" style="margin:0; padding:3px 10px; background:#aa0000;" onclick="stopExec()">BREAK</button>
+        <button class="tc-btn" style="margin:0; padding:3px 10px;" onclick="hideDosScreen()">IDE (ESC)</button>
       </span>
     </div>
   </div>
@@ -2470,6 +2754,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     let ws;
     let sfxOn = true;
+    let overwriteMode = false;
     let errorLineNum = 0;
     let debugBreakpoints = new Set();
     let debugPausedLine = 0;
@@ -2521,7 +2806,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       const bundle = {
         project: currentProject || 'UNTITLED',
         exportedAt: new Date().toISOString(),
-        board: 'Shrike-Fi (ESP32-S3 + 1024-LUT FPGA)',
+        target: 'PICORV32',
         files: openFiles
       };
       const outName = (currentProject || 'PROJECT').toLowerCase() + '_bundle.json';
@@ -2538,9 +2823,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       } catch (err) {
         combined = editor.value;
       }
-      // Standardize void main() -> int main() and provide portable Turbo C++ / Shrike-Fi host shims
       const hostCpp = [
-        '/* Exported from Shrike-Fi Turbo C++ 3.0 IDE for host compilation */',
+        '/* Exported from Turbo C++ 3.0 IDE (PICORV32) */',
         '#include <cstdio>',
         '#include <cstdlib>',
         '#include <cstring>',
@@ -2606,7 +2890,10 @@ const char index_html[] PROGMEM = R"rawliteral(
     const renderTabs = () => {
       const bar = document.getElementById('file-tabs');
       bar.innerHTML = '';
-      Object.keys(openFiles).forEach(name => {
+      const names = Object.keys(openFiles);
+      const winNum = document.getElementById('win-num');
+      if (winNum) winNum.textContent = String(Math.max(1, names.indexOf(activeFile) + 1));
+      names.forEach(name => {
         const tab = document.createElement('button');
         tab.className = 'file-tab' + (name === activeFile ? ' active' : '') + (dirtyFiles[name] ? ' dirty' : '');
         tab.title = 'Switch to ' + name;
@@ -2819,7 +3106,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       "Starting MS-DOS...",
       "HIMEM is testing extended memory...done.",
       "EGAVGA.BGI GRAPHICS DRIVER V3.0 LOADED.",
-      "SHRIKE-FI SPI BRIDGE DRIVER V1.0 LOADED.",
+      "PICORV32 SPI BRIDGE DRIVER V1.0 LOADED.",
       "",
       "C:\\>CD TC\\BIN",
       "C:\\TC\\BIN>TC.EXE"
@@ -2902,7 +3189,6 @@ const char index_html[] PROGMEM = R"rawliteral(
         "#include <graphics.h>",
         "#include <conio.h>",
         "#include <dos.h>",
-        "#include <shrike.h>",
         "",
         "void drawPiano(int activeKey) {",
         "    int i, x;",
@@ -2981,17 +3267,16 @@ const char index_html[] PROGMEM = R"rawliteral(
       FPGA: [
         "#include <stdio.h>",
         "#include <dos.h>",
-        "#include <shrike.h>",
         "",
         "void main() {",
         "    int i, val;",
         "    clrscr();",
-        "    printf(\"BORLAND TURBO C++ 3.0 // SHRIKE-FI\\n\");",
+        "    printf(\"BORLAND TURBO C++ 3.0 // PICORV32\\n\");",
         "    printf(\"==================================\\n\");",
         "    for (i = 0; i < 8; i++) {",
         "        val = (i + 1) * 17;",
         "        fpga_poke(i, val);",
-        "        printf(\"FPGA REG[0x%02X] -> 0x%02X (%d)\\n\", i, fpga_peek(i), val);",
+        "        printf(\"REG[0x%02X] -> 0x%02X (%d)\\n\", i, fpga_peek(i), val);",
         "        delay(80);",
         "    }",
         "    printf(\"\\nDone! Press ESC to return to IDE.\");",
@@ -3050,42 +3335,72 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+    const toggleOverwrite = () => {
+      overwriteMode = !overwriteMode;
+      const badge = document.getElementById('ins-badge');
+      if (badge) {
+        badge.textContent = overwriteMode ? 'OVR' : 'INS';
+        badge.style.background = overwriteMode ? '#ffff55' : '#00aaaa';
+      }
+      updateHighlight();
+      editor.focus();
+    };
+
     const updateCursorPos = () => {
       const textUpToCursor = editor.value.substring(0, editor.selectionStart);
       const lines = textUpToCursor.split('\n');
       cursorPos.textContent = lines.length + ':' + (lines[lines.length - 1].length + 1);
     };
 
-    const highlightSingleLine = (rawLine) => {
-      const tokenRe = /(\/\/[^\n]*)|(#[^\n]*)|("(?:\\.|[^"\\])*")|\b(void|int|long|char|const|enum|struct|class|public|private|protected|new|delete|nullptr|NULL|sizeof|switch|case|default|do|if|else|for|while|return|break|cout|endl|printf|scanf|clrscr|textcolor|delay|sound|nosound|fpga_poke|fpga_peek|outportb|inportb|initgraph|closegraph|cleardevice|setcolor|setfillstyle|line|rectangle|bar|circle|ellipse|putpixel|mousex|mousey|mouseclick|outtextxy|kbhit|getch)\b|\b(0x[0-9a-fA-F]+|\d+)\b/g;
-      let out = '';
-      let lastIdx = 0;
+    const highlightSingleLine = (rawLine, caretCol = -1) => {
+      const tokenRe = /(\/\/[^\n]*)|(#[^\n]*)|("(?:\\.|[^"\\])*")|\b(void|int|long|char|bool|true|false|const|enum|struct|class|public|private|protected|new|delete|nullptr|NULL|sizeof|switch|case|default|do|if|else|for|while|continue|return|break|cout|endl|printf|scanf|clrscr|textcolor|delay|sound|nosound|fpga_poke|fpga_peek|outportb|inportb|initgraph|closegraph|cleardevice|setcolor|setfillstyle|line|rectangle|bar|circle|ellipse|putpixel|mousex|mousey|mouseclick|outtextxy|kbhit|getch)\b|\b(0x[0-9a-fA-F]+|\d+)\b/g;
+      const clsMap = new Array(rawLine.length).fill('');
       let m;
       while ((m = tokenRe.exec(rawLine)) !== null) {
-        out += escapeHtml(rawLine.slice(lastIdx, m.index));
-        const esc = escapeHtml(m[0]);
         let cls = '';
         if (m[1]) cls = 'sy-com';
-        if (m[2]) cls = 'sy-pp';
-        if (m[3]) cls = 'sy-str';
-        if (m[4]) cls = 'sy-kw';
-        if (m[5]) cls = 'sy-num';
-        out += '<span class="' + cls + '">' + esc + '</span>';
-        lastIdx = tokenRe.lastIndex;
+        else if (m[2]) cls = 'sy-pp';
+        else if (m[3]) cls = 'sy-str';
+        else if (m[4]) cls = 'sy-kw';
+        else if (m[5]) cls = 'sy-num';
+        for (let k = m.index; k < tokenRe.lastIndex; k++) clsMap[k] = cls;
       }
-      out += escapeHtml(rawLine.slice(lastIdx));
+
+      let out = '';
+      for (let idx = 0; idx < rawLine.length; idx++) {
+        const ch = escapeHtml(rawLine[idx]);
+        const cls = clsMap[idx];
+        if (idx === caretCol) {
+          const caretCls = overwriteMode ? 'dos-caret' : 'dos-caret ins-mode';
+          out += '<span class="' + caretCls + (cls ? ' ' + cls : '') + '">' + ch + '</span>';
+        } else if (cls) {
+          out += '<span class="' + cls + '">' + ch + '</span>';
+        } else {
+          out += ch;
+        }
+      }
+      if (caretCol === rawLine.length) {
+        const caretCls = overwriteMode ? 'dos-caret' : 'dos-caret ins-mode';
+        out += '<span class="' + caretCls + '">&nbsp;</span>';
+      }
       return out;
     };
 
     const updateHighlight = () => {
-      const lines = editor.value.split('\n');
+      const val = editor.value;
+      const sel = editor.selectionStart || 0;
+      const beforeCaret = val.slice(0, sel).split('\n');
+      const caretLine = beforeCaret.length;
+      const caretCol = beforeCaret[beforeCaret.length - 1].length;
+
+      const lines = val.split('\n');
       let gutterHtml = '';
       let htmlOut = '';
       for (let i = 0; i < lines.length; i++) {
         const ln = i + 1;
         const isBp = debugBreakpoints.has(ln);
         gutterHtml += `<span class="g-ln${isBp ? ' bp' : ''}" data-ln="${ln}">${isBp ? '●' : ''}${ln}</span>`;
-        const lineHtml = highlightSingleLine(lines[i]);
+        const lineHtml = highlightSingleLine(lines[i], ln === caretLine ? caretCol : -1);
         if (ln === errorLineNum) {
           htmlOut += '<span class="err-line">' + (lineHtml || ' ') + '</span>\n';
           continue;
@@ -3125,8 +3440,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       dirtyFiles[activeFile] = true;
       renderTabs();
     });
-    editor.addEventListener('click', updateCursorPos);
-    editor.addEventListener('keyup', updateCursorPos);
+    editor.addEventListener('click', updateHighlight);
+    editor.addEventListener('keyup', updateHighlight);
     editor.addEventListener('scroll', () => {
       hl.scrollTop = editor.scrollTop;
       hl.scrollLeft = editor.scrollLeft;
@@ -3134,6 +3449,11 @@ const char index_html[] PROGMEM = R"rawliteral(
     });
 
     editor.addEventListener('keydown', (e) => {
+      if (e.key === 'Insert') {
+        e.preventDefault();
+        toggleOverwrite();
+        return;
+      }
       if (e.key === 'Tab') {
         e.preventDefault();
         const s = editor.selectionStart;
@@ -3155,6 +3475,20 @@ const char index_html[] PROGMEM = R"rawliteral(
         editor.value = before + insert + editor.value.substring(editor.selectionEnd);
         editor.selectionStart = editor.selectionEnd = s + insert.length;
         updateHighlight();
+        return;
+      }
+      if (overwriteMode && e.key.length === 1 && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        const s = editor.selectionStart;
+        const end = editor.selectionEnd;
+        if (s === end && s < editor.value.length && editor.value[s] !== '\n') {
+          e.preventDefault();
+          editor.value = editor.value.substring(0, s) + e.key + editor.value.substring(s + 1);
+          editor.selectionStart = editor.selectionEnd = s + 1;
+          openFiles[activeFile] = editor.value;
+          dirtyFiles[activeFile] = true;
+          updateHighlight();
+          renderTabs();
+        }
       }
     });
 
@@ -3171,7 +3505,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     };
 
     const showModal = (title, text) => {
-      document.getElementById('modal-title').textContent = title;
+      document.getElementById('modal-title').textContent = '╔══ ' + title + ' ══╗';
       document.getElementById('modal-body').textContent = text;
       document.getElementById('modal').style.display = 'flex';
     };
@@ -3202,7 +3536,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     const showGraphicsGallery = () => {
       closeMenus();
       const body = document.getElementById('modal-body');
-      document.getElementById('modal-title').textContent = 'BGI Graphics Demo Gallery';
+      document.getElementById('modal-title').textContent = '╔══ BGI Graphics Demo Gallery ══╗';
       body.innerHTML = '<div style="margin-bottom:8px">Load a sample into the editor, then press Alt+R.</div>';
       const entries = [
         ['ANIM','Animated circles','Frame-by-frame BGI animation using delay() and cleardevice().'],
@@ -3235,7 +3569,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     const showTemplates = () => {
       closeMenus();
       const body = document.getElementById('modal-body');
-      document.getElementById('modal-title').textContent = 'Code Templates';
+      document.getElementById('modal-title').textContent = '╔══ Code Templates ══╗';
       body.innerHTML = '<div style="margin-bottom:8px">Insert a starter into the active editor:</div>';
       Object.keys(templateLibrary).forEach((name) => {
         const b = document.createElement('button');
@@ -3279,7 +3613,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         }
         if (!msg.startsWith('CMD:')) return;
         const c = msg.slice(4);
-        if (c === 'CLS') { dosOut.textContent = ''; dosOut.style.color = '#cccccc'; return; }
+        if (c === 'CLS') { dosOut.textContent = ''; dosOut.style.color = '#ffffff'; return; }
         if (c.startsWith('TXTCOLOR:')) {
           const idx = parseInt(c.slice(9)) & 15;
           dosOut.style.color = egaPalette[idx];
@@ -3301,7 +3635,7 @@ const char index_html[] PROGMEM = R"rawliteral(
           dosInRow.style.display = 'none';
           stopSpeaker();
           dosOut.textContent += '\nC:\\TC\\BIN>';
-          msgLog.textContent = 'Execution finished on Shrike-Fi.';
+          msgLog.textContent = 'Execution finished on PICORV32.';
           return;
         }
         if (c.startsWith('SOUND:')) { pcSpeaker(parseInt(c.slice(6))); return; }
@@ -3331,7 +3665,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         if (c.startsWith('FILES:')) {
           const list = c.slice(6).split('|').filter(Boolean);
           const body = document.getElementById('modal-body');
-          document.getElementById('modal-title').textContent = 'Project Files / Open Source';
+          document.getElementById('modal-title').textContent = '╔══ Project Files / Open Source ══╗';
           body.innerHTML = '';
           if (!list.length) body.textContent = 'No saved source files found on LittleFS.';
           list.forEach(f => {
@@ -3382,8 +3716,8 @@ const char index_html[] PROGMEM = R"rawliteral(
           return;
         }
         if (c.startsWith('REGS:')) {
-          msgLog.textContent = 'FPGA SPI Telemetry:\n' + c.slice(5);
-          showModal('ForgeFPGA Registers (0x00 - 0x0F)', c.slice(5));
+          msgLog.textContent = 'PICORV32 SPI Telemetry:\n' + c.slice(5);
+          showModal('PICORV32 Registers (0x00 - 0x0F)', c.slice(5));
         }
       };
     };
@@ -3488,15 +3822,15 @@ const char index_html[] PROGMEM = R"rawliteral(
     };
 
     const helpPages = {
-      overview: 'TURBO C++ 3.0 - SHRIKE-FI HELP\n\nAlt+H   Help index\nAlt+T   Code templates\nAlt+N   New source file\nAlt+O   Open from LittleFS\nAlt+S   Save active file\nCtrl+S  Save all open files\nAlt+P   Project manager\nAlt+C   Compile active translation unit\nAlt+R   Run active program\nAlt+U   User screen\nAlt+B   Toggle breakpoint at cursor\nAlt+I   Debug Step\nAlt+E   Debug Continue\nAlt+G   Inspect FPGA registers\nAlt+L   Toggle line numbers\nAlt+V   Toggle VGA scanlines\nAlt+Z   Zoom / unzoom editor\nAlt+M   Toggle SFX\nAlt+F   Fullscreen',
-      language: 'SUPPORTED LANGUAGE SUBSET\n\nTypes: int, long, char, void, const, enum, struct, class, pointers (*), &\nOOP: class/struct fields, methods, constructors, new / delete, -> and .\nControl flow: if/else, switch/case/default, for, while, do-while, break, return',
+      overview: 'TURBO C++ 3.0 - PICORV32 HELP\n\nAlt+H   Help\nAlt+O   Open\nAlt+S   Save\nAlt+C   Compile\nAlt+R   Run\nAlt+F   Fullscreen\nAlt+U   User screen\nAlt+T   Code templates\nAlt+P   Project manager\nAlt+B   Toggle breakpoint\nAlt+I   Debug Step\nAlt+E   Debug Continue\nAlt+G   Inspect registers\nIns     Toggle INS / OVR',
+      language: 'SUPPORTED LANGUAGE SUBSET\n\nTypes: int, long, char, bool, true/false, void, const, enum, struct, class, pointers (*), &\nOOP: class/struct fields, methods, constructors, new / delete, -> and .\nControl flow: if/else, ?: ternary, switch/case/default, for, while, do-while, continue, break, return',
       libraries: 'BUILT-IN LIBRARY COMPATIBILITY\n\nstdio.h: printf(), scanf()\niostream.h: cout, endl\nconio.h: clrscr(), getch(), kbhit()\ndos.h: delay(), sound(), nosound()\ngraphics.h: initgraph(), closegraph(), line(), rectangle(), bar(), circle(), ellipse(), putpixel(), outtextxy(), setcolor(), setfillstyle()\nMouse: mousex(), mousey(), mouseclick()',
-      shrike: 'SHRIKE-FI API\n\nfpga_poke(address, value)  Write an FPGA register\nfpga_peek(address)         Read an FPGA register\n\nThe FPGA register bridge is accessed through the ESP32-S3 SPI connection.',
-      limits: 'EXPORTING & INTERPRETER NOTES\n\nExport Active Source downloads .CPP/.H directly.\nExport Project Bundle downloads all tabs as .JSON.\nExport Host C++ + Build Script generates a host-ready C++ file plus build_host.sh / build_host.bat so you can compile a native executable on your PC.'
+      picorv32: 'PICORV32 API\n\nfpga_poke(address, value)  Write a register\nfpga_peek(address)         Read a register\n\nRegisters are accessed over the SPI bridge.',
+      limits: 'EXPORTING & INTERPRETER NOTES\n\nExport Active Source downloads .CPP/.H directly.\nExport Project Bundle downloads all tabs as .JSON.\nExport Host C++ + Build Script generates a host-ready C++ file plus build_host.sh / build_host.bat.'
     };
     const showHelp = (page = 'overview') => {
       closeMenus();
-      const titles = {overview:'Turbo C++ Help', language:'C/C++ Language Reference', libraries:'Library Reference', shrike:'Shrike-Fi API', limits:'Interpreter Notes'};
+      const titles = {overview:'Turbo C++ Help', language:'C/C++ Language Reference', libraries:'Library Reference', picorv32:'PICORV32 API', limits:'Interpreter Notes'};
       showModal(titles[page] || titles.overview, helpPages[page] || helpPages.overview);
     };
 
@@ -3553,7 +3887,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     const projectManager = () => {
       closeMenus(); rememberActiveFile();
       const body = document.getElementById('modal-body');
-      document.getElementById('modal-title').textContent = 'Project Manager';
+      document.getElementById('modal-title').textContent = '╔══ Project Manager ══╗';
       body.innerHTML = '';
       const info = document.createElement('div');
       info.textContent = 'Current project: ' + currentProject + ' | Open files: ' + Object.keys(openFiles).length;
@@ -3568,8 +3902,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       ];
       actions.forEach(([label, fn]) => { const b=document.createElement('button'); b.className='tc-btn'; b.style.cssText='display:block;width:100%;margin:5px 0;background:#000080'; b.textContent=label; b.onclick=()=>{closeModal();fn();}; body.appendChild(b); });
       const note = document.createElement('div');
-      note.style.cssText = 'margin-top:8px;font-size:11px';
-      note.textContent = 'Export options download files directly to your host device so you are never locked inside the board.';
+      note.style.cssText = 'margin-top:8px;font-size:15px';
+      note.textContent = 'Export options download files directly to your host device.';
       body.appendChild(note);
       document.getElementById('modal').style.display = 'flex';
     };
@@ -3605,7 +3939,19 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     const aboutTC = () => {
       closeMenus();
-      showModal('About Turbo C++', 'Borland Turbo C++ Version 3.0\nShrike-Fi Dual-Silicon Edition\nESP32-S3 + Renesas ForgeFPGA\n\nCrafted by Frank Jennings\n\nSupports struct, class, ctors, new/ptr,\nBGI Canvas, Host Export & SPI Bridge.');
+      document.getElementById('modal-title').textContent = '╔══ About Turbo C++ ══╗';
+      document.getElementById('modal-body').innerHTML =
+        '<div class="tc-about-card">' +
+        '<div class="tc-about-hi">TURBO C++ VERSION 3.0</div>' +
+        '<div class="tc-about-cy">Copyright (c) 1992 Borland International</div>' +
+        '<div style="margin:8px 0;border-top:2px solid #55ffff;padding-top:8px;">' +
+        '<div>Target  : <span class="tc-about-hi">PICORV32 RISC-V</span></div>' +
+        '<div>Graphics: <span class="tc-about-hi">BGI 640x320</span></div>' +
+        '<div>Crafted by <span class="tc-about-hi">Frank Jennings</span></div>' +
+        '</div>' +
+        '<div class="tc-about-cy" style="font-size:15px;">C++ Subset • Pointers • Classes • BGI</div>' +
+        '</div>';
+      document.getElementById('modal').style.display = 'flex';
     };
 
     const toggleZoom = () => {
@@ -3629,7 +3975,6 @@ const char index_html[] PROGMEM = R"rawliteral(
     const toggleSfx = () => {
       closeMenus();
       sfxOn = !sfxOn;
-      document.getElementById('sfx-btn').innerHTML = '<span class="hk">Alt+M</span> ' + (sfxOn ? 'SFX:ON' : 'SFX:OFF');
       if (sfxOn) tone(880, 0.04);
     };
 
@@ -3818,12 +4163,12 @@ void setup() {
   fpga.flash("/bitstream.bin", shrike_picorv32_bin_len);
   delay(100);
 
-  WiFi.softAP(AP_SSID, AP_PASS);
+  setupWiFiBridge();
 
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* request) {
-    request->send(204);
+    request->send_P(200, "image/svg+xml", tc_favicon_svg);
   });
   server.on("/download", HTTP_GET, [](AsyncWebServerRequest* request) {
     if (!request->hasParam("file")) {
@@ -3864,4 +4209,5 @@ void loop() {
     waitingForScanf = false;
     dosCmd("DONE");
   }
+  delay(1);
 }
